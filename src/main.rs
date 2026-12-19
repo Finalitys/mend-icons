@@ -117,6 +117,8 @@ pub struct App {
 
     picked: Option<Picked>,
     style: Style,
+    /// 「自定义颜色」按钮里选的底色
+    custom_bg: [u8; 3],
 
     busy: Busy,
     confirm_rebuild: bool,
@@ -131,6 +133,10 @@ pub struct App {
     theme_checked: f64,
     show_settings: bool,
     lang: Lang,
+    /// 主题渐变：(从, 到, 开始时间)，0 = 深色、1 = 浅色
+    theme_anim: Option<(f32, f32, f64)>,
+    /// 上次换选中快捷方式的时间（右边详情淡入用）
+    selected_at: f64,
 }
 
 impl App {
@@ -150,7 +156,8 @@ impl App {
             selected: None,
             only_problems: false,
             picked: None,
-            style: Style { fit: Fit::Contain, rounded: false },
+            style: Style::default(),
+            custom_bg: [0x2F, 0x6F, 0xD8],
             busy: Busy::None,
             confirm_rebuild: false,
             alert: None,
@@ -160,6 +167,8 @@ impl App {
             theme_checked: 0.0,
             show_settings: false,
             // 第一次打开时跟 Windows 的界面语言一致，之后用用户选的
+            theme_anim: None,
+            selected_at: 0.0,
             lang: shell::load_setting("lang").and_then(|v| Lang::parse(&v)).unwrap_or_else(shell::system_lang),
         };
         i18n::set_lang(app.lang);
@@ -192,14 +201,40 @@ impl App {
         }
     }
 
-    /// 换配色，同时让 Windows 画的窗口边框也跟着变
-    fn apply_theme(&mut self) {
+    /// 换配色，同时让 Windows 画的窗口边框也跟着变。animate = 用 0.3 秒渐变过去
+    fn apply_theme(&mut self, animate: bool) {
+        let was_light = self.light;
         self.light = self.wants_light();
-        set_light(&self.ctx, self.light);
+        if animate && was_light != self.light {
+            let from = if was_light { 1.0 } else { 0.0 };
+            self.theme_anim = Some((from, 1.0 - from, self.now()));
+        } else {
+            self.theme_anim = None;
+            set_light(&self.ctx, self.light);
+            self.finish_theme();
+        }
+    }
+
+    /// 渐变结束后：窗口边框颜色、系统的深浅色标记
+    fn finish_theme(&self) {
         let c = |c: Color32| [c.r(), c.g(), c.b()];
         shell::style_window(c(bg()), c(text()), c(border()));
         let sys = if self.light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark };
         self.ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(sys));
+    }
+
+    /// 每帧推进主题渐变
+    fn tick_theme(&mut self) {
+        let Some((from, to, start)) = self.theme_anim else { return };
+        let t = ((self.now() - start) / 0.3) as f32;
+        if t >= 1.0 {
+            self.theme_anim = None;
+            set_mix(&self.ctx, to);
+            self.finish_theme();
+        } else {
+            set_mix(&self.ctx, from + (to - from) * ease_out(t));
+            self.ctx.request_repaint();
+        }
     }
 
     fn set_lang(&mut self, lang: Lang) {
@@ -212,7 +247,7 @@ impl App {
     fn set_theme_pref(&mut self, pref: ThemePref) {
         self.theme_pref = pref;
         shell::save_setting("theme", pref.as_str());
-        self.apply_theme();
+        self.apply_theme(true);
     }
 
     fn now(&self) -> f64 {
@@ -401,6 +436,9 @@ impl App {
             }
             self.rescan();
         }
+        if self.selected.as_ref() != Some(&path) {
+            self.selected_at = self.now();
+        }
         self.selected = Some(path);
     }
 
@@ -412,13 +450,14 @@ impl eframe::App for App {
         self.poll();
         if !self.started {
             self.started = true;
-            self.apply_theme();
+            self.apply_theme(false);
         }
+        self.tick_theme();
         // 跟随系统时，Windows 切换深浅色后这里也跟着换（读一个设置项，几乎不花时间）
         if self.theme_pref == ThemePref::System && self.now() - self.theme_checked > 2.0 {
             self.theme_checked = self.now();
             if shell::system_uses_light() != self.light {
-                self.apply_theme();
+                self.apply_theme(true);
             }
         }
         self.handle_drops();
@@ -538,6 +577,10 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let mut clicked = None;
                 let mut shown = 0;
+                // 选中的高亮条先占个位置（画在每一行下面），等知道选中行在哪之后再填上，这样它可以滑过去
+                let highlight = ui.painter().add(egui::Shape::Noop);
+                let origin = ui.cursor().top();
+                let mut selected_rect = None;
                 for item in &self.items {
                     let bad = matches!(item.sc.status, Status::IconMissing | Status::TargetMissing);
                     if self.only_problems && !bad {
@@ -545,7 +588,11 @@ impl App {
                     }
                     shown += 1;
                     let selected = self.selected.as_ref() == Some(&item.sc.path);
-                    if list_row(ui, item, selected).clicked() {
+                    let resp = list_row(ui, item, selected);
+                    if selected {
+                        selected_rect = Some(resp.rect);
+                    }
+                    if resp.clicked() {
                         clicked = Some(item.sc.path.clone());
                     }
                 }
@@ -562,9 +609,18 @@ impl App {
                         ui.label(egui::RichText::new(text).color(text_faint()));
                     });
                 }
+                if let Some(r) = selected_rect {
+                    let y = ui.ctx().animate_value_with_time(Id::unique("list_highlight"), r.top() - origin, 0.16);
+                    let r = Rect::from_min_size(pos2(r.left(), origin + y), r.size());
+                    ui.painter().set(
+                        highlight,
+                        egui::epaint::RectShape::new(r, CornerRadius::same(9), chip_on(), Stroke::new(1.0, chip_on_border()), egui::StrokeKind::Inside),
+                    );
+                }
                 if let Some(p) = clicked {
                     if self.selected.as_ref() != Some(&p) {
                         self.selected = Some(p);
+                        self.selected_at = self.now();
                     }
                 }
             });
@@ -591,6 +647,12 @@ impl App {
             if self.selected_item().is_none() {
                 self.empty_detail(ui);
                 return;
+            }
+            // 换了选中的快捷方式时，右边内容淡入
+            let t = ((self.now() - self.selected_at) / 0.18) as f32;
+            if t < 1.0 {
+                ui.ctx().request_repaint();
+                ui.set_opacity(ease_out(t));
             }
             // 窗口很矮时内容放不下，可以上下滚动
             egui::ScrollArea::vertical().id_salt("detail").auto_shrink([false, false]).show(ui, |ui| self.detail_body(ui));
@@ -678,6 +740,7 @@ impl App {
                     }
                     ui.label(egui::RichText::new(tr("圆角")).color(text_dim()));
                 });
+                self.style_extras(ui);
             }
 
             ui.add_space(4.0);
@@ -697,6 +760,55 @@ impl App {
                         .size(12.0),
                 );
             }
+        }
+    }
+
+    /// 底色、留白、投影
+    fn style_extras(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("底色")).color(text_dim()));
+            ui.add_space(4.0);
+            // 透明 + 几个常用色
+            const PRESETS: [[u8; 3]; 5] =
+                [[0xFF, 0xFF, 0xFF], [0x26, 0x26, 0x24], [0xD9, 0x77, 0x57], [0x3B, 0x82, 0xF6], [0x4C, 0xA8, 0x6A]];
+            if swatch(ui, None, self.style.background.is_none()).on_hover_text(tr("透明")).clicked() {
+                self.style.background = None;
+                changed = true;
+            }
+            for c in PRESETS {
+                if swatch(ui, Some(c), self.style.background == Some(c)).clicked() {
+                    self.style.background = Some(c);
+                    changed = true;
+                }
+            }
+            // 自定义颜色：点开是调色板
+            let custom_on = self.style.background.is_some_and(|c| !PRESETS.contains(&c));
+            let resp = ui.color_edit_button_srgb(&mut self.custom_bg).on_hover_text(tr("自定义颜色"));
+            if custom_on {
+                ui.painter().rect_stroke(resp.rect.expand(2.5), CornerRadius::same(6), Stroke::new(2.0, accent()), egui::StrokeKind::Middle);
+            }
+            if resp.changed() || (resp.clicked() && !custom_on) {
+                self.style.background = Some(self.custom_bg);
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("边距")).color(text_dim()));
+            let mut pct = (self.style.padding * 100.0).round();
+            ui.spacing_mut().slider_width = 150.0;
+            if ui.add(egui::Slider::new(&mut pct, 0.0..=25.0).step_by(1.0).suffix("%")).changed() {
+                self.style.padding = pct / 100.0;
+                changed = true;
+            }
+            ui.add_space(12.0);
+            if toggle(ui, &mut self.style.shadow).changed() {
+                changed = true;
+            }
+            ui.label(egui::RichText::new(tr("阴影")).color(text_dim()));
+        });
+        if changed {
+            self.restyle();
         }
     }
 
@@ -803,10 +915,7 @@ impl App {
             self.settings_dialog(ctx);
         }
         if self.confirm_rebuild {
-            let modal = egui::Modal::new(Id::unique("confirm_rebuild"))
-                .backdrop_color(backdrop())
-                .frame(card().inner_margin(Margin::same(22)))
-                .show(ctx, |ui| {
+            let modal = show_modal(ctx, Id::unique("confirm_rebuild"), |ui| {
                     ui.set_width(380.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.label(egui::RichText::new(tr("彻底重建图标缓存")).font(serif(19.0)).color(text()));
@@ -840,10 +949,7 @@ impl App {
         }
 
         if self.busy == Busy::Rebuilding {
-            egui::Modal::new(Id::unique("rebuilding"))
-                .backdrop_color(backdrop())
-                .frame(card().inner_margin(Margin::same(22)))
-                .show(ctx, |ui| {
+            show_modal(ctx, Id::unique("rebuilding"), |ui| {
                     ui.set_width(320.0);
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(18.0).color(accent()));
@@ -854,10 +960,7 @@ impl App {
         }
 
         if let Some(text) = self.alert.clone() {
-            let modal = egui::Modal::new(Id::unique("alert"))
-                .backdrop_color(backdrop())
-                .frame(card().inner_margin(Margin::same(22)))
-                .show(ctx, |ui| {
+            let modal = show_modal(ctx, Id::unique("alert"), |ui| {
                     ui.set_width(380.0);
                     ui.label(egui::RichText::new(tr("需要你手动处理一下")).font(serif(18.0)).color(theme::text()));
                     ui.label(egui::RichText::new(&text).color(text_dim()));
@@ -874,10 +977,7 @@ impl App {
     fn settings_dialog(&mut self, ctx: &egui::Context) {
         let mut pref = self.theme_pref;
         let mut lang = self.lang;
-        let modal = egui::Modal::new(Id::unique("settings"))
-            .backdrop_color(backdrop())
-            .frame(card().inner_margin(Margin::same(22)))
-            .show(ctx, |ui| {
+        let modal = show_modal(ctx, Id::unique("settings"), |ui| {
                 ui.set_width(420.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(egui::RichText::new(tr("设置")).font(serif(20.0)).color(text()));
@@ -996,9 +1096,8 @@ fn list_row(ui: &mut egui::Ui, item: &Item, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::CLICK);
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     let painter = ui.painter();
-    if selected {
-        painter.rect(rect, CornerRadius::same(9), chip_on(), Stroke::new(1.0, chip_on_border()), egui::StrokeKind::Inside);
-    } else if hover > 0.0 {
+    // 选中的高亮条由列表统一画（会滑动），这里只管鼠标悬停
+    if !selected && hover > 0.0 {
         painter.rect_filled(rect, CornerRadius::same(9), tint(0.04 * hover));
     }
     let ir = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(28.0, 28.0));
@@ -1032,6 +1131,68 @@ fn status_text(sc: &Shortcut) -> (Color32, String) {
             (ok(), trf("{}，看起来正常", &[&what]))
         }
     }
+}
+
+/// 对话框：出现时从 94% 放大到 100%，后面的遮罩同时淡入
+fn show_modal<T>(ctx: &egui::Context, id: Id, content: impl FnOnce(&mut egui::Ui) -> T) -> egui::ModalResponse<T> {
+    // 记下这个对话框上一帧有没有显示；隔了一帧以上再出现，就重新播放动画
+    let frame = ctx.cumulative_frame_nr();
+    let now = ctx.input(|i| i.time);
+    let key = id.with("pop");
+    let start = ctx.data_mut(|d| {
+        let (last, start) = d.get_temp::<(u64, f64)>(key).unwrap_or((0, now));
+        let start = if last + 1 < frame { now } else { start };
+        d.insert_temp(key, (frame, start));
+        start
+    });
+    let t = ((now - start) / 0.18) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    let t = ease_out(t);
+    let screen = ctx.content_rect();
+    // 遮罩自己画在对话框下面一层，这样对话框缩放时遮罩不会跟着缩
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, id.with("backdrop")))
+        .rect_filled(screen, CornerRadius::ZERO, alpha(backdrop(), t));
+    let s = 0.94 + 0.06 * t;
+    let c = screen.center().to_vec2();
+    ctx.set_transform_layer(
+        egui::LayerId::new(egui::Order::Foreground, id),
+        egui::emath::TSTransform { scaling: s, translation: c * (1.0 - s) },
+    );
+    egui::Modal::new(id)
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(card().inner_margin(Margin::same(22)))
+        .show(ctx, content)
+}
+
+/// 颜色小圆点（选底色用）。color 为 None 时画成棋盘格，表示透明
+fn swatch(ui: &mut egui::Ui, color: Option<[u8; 3]>, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::CLICK);
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+    let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.15);
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = 9.0 + hover * 1.0;
+    match color {
+        Some([red, g, b]) => {
+            painter.circle_filled(c, r, Color32::from_rgb(red, g, b));
+        }
+        None => {
+            // 透明：四格棋盘
+            let (a, b) = checker_colors();
+            painter.circle_filled(c, r, a);
+            for (dx, dy) in [(-1.0, -1.0), (1.0, 1.0)] {
+                let q = Rect::from_two_pos(c, c + vec2(dx * r * 0.7, dy * r * 0.7));
+                painter.rect_filled(q, CornerRadius::ZERO, b);
+            }
+        }
+    }
+    painter.circle_stroke(c, r, Stroke::new(1.0, border()));
+    if sel > 0.0 {
+        painter.circle_stroke(c, r + 3.0, Stroke::new(2.0, alpha(accent(), sel)));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 太长的文字截断，末尾加"…"

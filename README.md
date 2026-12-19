@@ -26,7 +26,7 @@
 | **轻度刷新** | 让 Windows 重新读一遍图标，不关闭任何东西 |
 | **彻底重建** | 清空 Windows 的图标缓存后重新生成（见下方说明） |
 | **自动检查** | 扫描桌面快捷方式：🔴 图标文件丢了 · 🟡 指向的程序已经不存在 |
-| **换成自己的图片** | 拖入 PNG / JPG / WebP / BMP / ICO，可选"完整显示 / 裁剪填满"和圆角，实时预览真实大小 |
+| **换成自己的图片** | 拖入 PNG / JPG / WebP / BMP / ICO，可选"完整显示 / 裁剪填满"、圆角、底色、边距和阴影，实时预览真实大小 |
 | **改用程序自带的图标** | 图标文件丢了但程序还在时，一键改回程序本身的图标 |
 | **恢复原来的图标** | 第一次修改前自动备份，随时改回去 |
 | **深色 / 浅色** | 标题栏的齿轮里可以选跟随系统、浅色或深色 |
@@ -116,7 +116,7 @@ target\release\mend.exe --demo C:\Temp\mend-demo\桌面   # 演示模式：把�
 - **Light refresh**: ask Windows to re-read icons, nothing gets closed.
 - **Full rebuild**: restart Explorer and delete the icon cache (`IconCache.db`, `iconcache_*.db`) so Windows regenerates it. The taskbar disappears for about 5 seconds and open folder windows are closed. None of your files are touched.
 - **Scan**: marks desktop shortcuts whose icon file is missing (red) or whose target program no longer exists (yellow).
-- **Custom icon from any picture**: drop a PNG / JPG / WebP / BMP / ICO, choose fit or fill and optional rounded corners, and Mend writes a 7-size `.ico` (16–256 px) and applies it.
+- **Custom icon from any picture**: drop a PNG / JPG / WebP / BMP / ICO, choose fit or fill, rounded corners, a background color, padding and a soft shadow, and Mend writes a 7-size `.ico` (16–256 px) and applies it.
 - **Use the program's own icon** and **restore the original icon** (the original is backed up before the first change).
 - Supports both `.lnk` shortcuts and `.url` internet shortcuts (e.g. Steam games).
 - Light and dark themes (gear icon in the title bar): follow Windows, light or dark.

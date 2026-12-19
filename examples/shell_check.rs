@@ -33,7 +33,7 @@ fn main() {
         return;
     }
     let img = ico::load(&dir.join("test.png")).unwrap();
-    let ico_bytes = ico::encode(&ico::master(&img, ico::Style { fit: ico::Fit::Contain, rounded: true }));
+    let ico_bytes = ico::encode(&ico::master(&img, ico::Style { rounded: true, ..ico::Style::default() }));
     for name in ["坏图标.lnk", "游戏.url"] {
         let p = dir.join(name);
         show("修改前", &p);

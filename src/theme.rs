@@ -5,12 +5,13 @@ use eframe::egui::{
     Rect, Shadow, Stroke, pos2, vec2,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 // ---------- 配色 ----------
 // 暖色调：深色是炭灰底 + 米白字，浅色是米白纸底 + 炭灰字，强调色都是陶土橙，不用偏蓝的冷灰。
 // 两套配色放在下面，切换主题时只改一个开关，所有颜色函数自动跟着变。
 
+#[derive(Clone, Copy)]
 pub struct Palette {
     chrome: Color32,
     bg: Color32,
@@ -88,10 +89,47 @@ const LIGHT: Palette = Palette {
     tint: Color32::BLACK,
 };
 
-static LIGHT_MODE: AtomicBool = AtomicBool::new(false);
+/// 深色和浅色混合的比例：0 = 深色，1 = 浅色，中间的值是切换主题时的渐变过程。
+/// （存成 f32 的二进制，这样可以放进原子变量里）
+static MIX: AtomicU32 = AtomicU32::new(0);
 
-fn pal() -> &'static Palette {
-    if LIGHT_MODE.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+fn mix() -> f32 {
+    f32::from_bits(MIX.load(Ordering::Relaxed))
+}
+
+fn pal() -> Palette {
+    let t = mix();
+    if t <= 0.0 {
+        return DARK;
+    }
+    if t >= 1.0 {
+        return LIGHT;
+    }
+    let (a, b) = (DARK, LIGHT);
+    let c = |x: Color32, y: Color32| lerp_color(x, y, t);
+    Palette {
+        chrome: c(a.chrome, b.chrome),
+        bg: c(a.bg, b.bg),
+        card: c(a.card, b.card),
+        card_hi: c(a.card_hi, b.card_hi),
+        hover: c(a.hover, b.hover),
+        press: c(a.press, b.press),
+        border: c(a.border, b.border),
+        text: c(a.text, b.text),
+        text_dim: c(a.text_dim, b.text_dim),
+        text_faint: c(a.text_faint, b.text_faint),
+        accent: c(a.accent, b.accent),
+        danger: c(a.danger, b.danger),
+        clay: c(a.clay, b.clay),
+        chip_on: c(a.chip_on, b.chip_on),
+        chip_on_border: c(a.chip_on_border, b.chip_on_border),
+        ok: c(a.ok, b.ok),
+        warn: c(a.warn, b.warn),
+        toggle_off: c(a.toggle_off, b.toggle_off),
+        checker: (c(a.checker.0, b.checker.0), c(a.checker.1, b.checker.1)),
+        shade: a.shade + (b.shade - a.shade) * t,
+        tint: c(a.tint, b.tint),
+    }
 }
 
 pub fn bg() -> Color32 { pal().bg }
@@ -232,9 +270,15 @@ impl ThemePref {
     }
 }
 
-/// 切换深色 / 浅色：换掉配色，并重新设置 egui 的整体样式
+/// 直接切到深色 / 浅色（没有渐变）
 pub fn set_light(ctx: &egui::Context, light: bool) {
-    LIGHT_MODE.store(light, Ordering::Relaxed);
+    set_mix(ctx, if light { 1.0 } else { 0.0 });
+}
+
+/// 设置深浅色混合比例（0 = 深色，1 = 浅色），并重新设置 egui 的整体样式。渐变时每帧调用一次
+pub fn set_mix(ctx: &egui::Context, t: f32) {
+    MIX.store(t.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    let light = t >= 0.5;
     ctx.set_theme(egui::Theme::Dark); // 只用一套样式槽，颜色全部由上面的配色决定
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         use egui::TextStyle::*;
@@ -269,6 +313,7 @@ pub fn set_light(ctx: &egui::Context, light: bool) {
         v.selection.bg_fill = alpha(p.accent, if light { 0.3 } else { 0.45 });
         v.selection.stroke = Stroke::new(1.0, p.text);
         v.hyperlink_color = p.accent;
+        v.slider_trailing_fill = true; // 滑块左边那段涂上强调色
 
         let r = CornerRadius::same(8);
         let w = &mut v.widgets;
@@ -478,21 +523,29 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, id_salt: &str, value: &
     let size = vec2(seg_w * options.len() as f32 + 4.0, 30.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(9), shade(0.25));
+    // 选中的那一块会滑到新位置：先占位，最后再画
+    let chip = ui.painter().add(egui::Shape::Noop);
     let mut changed = false;
     for (i, (v, text)) in options.iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + 2.0 + seg_w * i as f32, rect.top() + 2.0), vec2(seg_w, 26.0));
         let resp = ui.interact(r, ui.scope_id().with(("seg", id_salt, i)), egui::Sense::CLICK);
-        let on = *value == *v;
-        if on {
-            ui.painter().rect(r, CornerRadius::same(7), chip_on(), Stroke::new(1.0, chip_on_border()), egui::StrokeKind::Inside);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, CornerRadius::same(7), tint(0.04));
-        }
-        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *text, font.clone(), if on { self::text() } else { text_dim() });
+        let mut on = *value == *v;
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
             *value = *v;
             changed = true;
+            on = true;
+        } else if !on && ui.rect_contains_pointer(r) {
+            ui.painter().rect_filled(r, CornerRadius::same(7), tint(0.04));
         }
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *text, font.clone(), if on { self::text() } else { text_dim() });
+    }
+    if let Some(i) = options.iter().position(|(v, _)| *v == *value) {
+        let x = ui.ctx().animate_value_with_time(ui.scope_id().with(("seg_chip", id_salt)), seg_w * i as f32, 0.16);
+        let r = Rect::from_min_size(pos2(rect.left() + 2.0 + x, rect.top() + 2.0), vec2(seg_w, 26.0));
+        ui.painter().set(
+            chip,
+            egui::epaint::RectShape::new(r, CornerRadius::same(7), chip_on(), Stroke::new(1.0, chip_on_border()), egui::StrokeKind::Inside),
+        );
     }
     changed
 }
